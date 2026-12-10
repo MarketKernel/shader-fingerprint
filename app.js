@@ -1,14 +1,23 @@
 import {
-  BIT_COUNT,
-  BIT_SHADER_COUNT,
-  allSlotBitShaderIds,
-  bitShaderId,
+  CODEWORD_BITS,
+  DATA_BIT_COUNT,
+  DATA_POSITIONS,
+  ECC_BIT_COUNT,
+  HAMMING_PARITY_POSITIONS,
+  allSlotCodewordShaderIds,
   bitsFromOffset,
   detectFirstVisitTimestamp,
 } from "./shader-cache.js";
 
-const STORAGE_KEY = "shader-cache-lab:ts25:v1";
+const STORAGE_KEY = "shader-cache-lab:ts25-ecc31:v2";
 const HISTORY_LIMIT = 24;
+
+// Display order: 25 data bits (MSB 24 -> LSB 0), then 6 ECC parity bits (P16..P1, P0).
+const DISPLAY_POSITIONS = [
+  ...[...DATA_POSITIONS].reverse(),
+  ...[...HAMMING_PARITY_POSITIONS].reverse(),
+  0,
+];
 
 const visitLabels = {
   first: "Первый запуск",
@@ -157,12 +166,10 @@ function renderBitPills(bits) {
   const container = element("bit-pills");
   container.replaceChildren();
 
-  // MSB (bit 24) -> LSB (bit 0) so binary reads left-to-right.
-  for (let bitIndex = BIT_COUNT - 1; bitIndex >= 0; bitIndex--) {
+  for (let bitIndex = DATA_BIT_COUNT - 1; bitIndex >= 0; bitIndex--) {
     const value = bits[bitIndex] ?? null;
     const pill = document.createElement("span");
     pill.className = "bit-pill";
-    // Visual grouping every 4 bits from LSB (1 + 4 + 4 + 4 + 4 + 4 + 4 = 25)
     if (bitIndex > 0 && bitIndex % 4 === 0) {
       pill.classList.add("group-gap");
     }
@@ -180,7 +187,7 @@ function renderTimestampCard(unixSec, offsetSec, epochYear, metaText, bits) {
     element("first-visit-age").textContent = "";
     element("first-visit-unix").textContent = "Unix: —";
     element("ts-meta").textContent = metaText;
-    renderBitPills(bits ?? Array.from({ length: BIT_COUNT }, () => null));
+    renderBitPills(bits ?? Array.from({ length: DATA_BIT_COUNT }, () => null));
     return;
   }
 
@@ -232,6 +239,23 @@ function renderMarkerProbes(probes) {
   }
 }
 
+function createBitLabelCell(entry) {
+  const cell = document.createElement("td");
+  const indexSpan = document.createElement("span");
+  indexSpan.className = entry.kind === "ecc" ? "bit-index ecc-label" : "bit-index";
+  indexSpan.textContent = entry.label;
+
+  const weightSpan = document.createElement("span");
+  weightSpan.className = "bit-weight";
+  weightSpan.textContent =
+    entry.kind === "data"
+      ? `2^${entry.dataBitIndex} · ${formatDurationWeight(entry.dataBitIndex)}`
+      : entry.detail;
+
+  cell.append(indexSpan, weightSpan);
+  return cell;
+}
+
 function createShaderCell(shaderId, timeText, tagText, role, barPercent) {
   const cell = document.createElement("td");
   cell.className = "shader-cell";
@@ -253,7 +277,7 @@ function createShaderCell(shaderId, timeText, tagText, role, barPercent) {
   row.append(leftSpan, tagSpan);
   cell.append(row);
 
-  if (role !== "skipped" && role !== "early-exit") {
+  if (role !== "skipped") {
     const bar = document.createElement("div");
     bar.className = "mini-bar";
     const fill = document.createElement("span");
@@ -263,18 +287,6 @@ function createShaderCell(shaderId, timeText, tagText, role, barPercent) {
     cell.append(bar);
   }
 
-  return cell;
-}
-
-function createBitLabelCell(bitIndex) {
-  const cell = document.createElement("td");
-  const indexSpan = document.createElement("span");
-  indexSpan.className = "bit-index";
-  indexSpan.textContent = `Бит ${bitIndex}`;
-  const weightSpan = document.createElement("span");
-  weightSpan.className = "bit-weight";
-  weightSpan.textContent = `2^${bitIndex} · ${formatDurationWeight(bitIndex)}`;
-  cell.append(indexSpan, weightSpan);
   return cell;
 }
 
@@ -295,115 +307,100 @@ function createResultCell(bit, statusNote) {
   return valueCell;
 }
 
-function renderWriteMatrix(generation, unixSec, writes, writeSummary) {
+function renderWriteMatrix(generation, unixSec, writes, onesCount, zerosCount, writeSummary) {
   element("bits-subtitle").textContent =
-    `Первый визит (${fullDateFormat.format(unixSec * 1000)}). В слот #${generation} скомпилировано ровно ${BIT_COUNT} из ${BIT_SHADER_COUNT} шейдеров батчами по ${writeSummary.batchSize} за ${formatTime(writeSummary.totalMs)}; вторые половинки пар остались холодными.`;
-  element("bits-mode-badge").textContent = `Слот #${generation} · записано ${BIT_COUNT}/${BIT_SHADER_COUNT}`;
+    `Первый визит (${fullDateFormat.format(unixSec * 1000)}). В слот #${generation} скомпилировано только ${onesCount} из ${CODEWORD_BITS} шейдеров (биты «1») за ${formatTime(writeSummary.totalMs)}; ${zerosCount} нулей не запускались.`;
+  element("bits-mode-badge").textContent =
+    `Слот #${generation} · записано ${onesCount}/${CODEWORD_BITS} (${zerosCount} «0» пропущено)`;
 
   const tbody = element("bits-rows");
   tbody.replaceChildren();
 
-  const maxMs = Math.max(...writes.map((w) => w.avgMs), 0.01);
-  const byIndex = new Map(writes.map((w) => [w.bitIndex, w]));
+  const byPos = new Map(writes.map((w) => [w.pos, w]));
+  const maxMs = Math.max(...writes.map((w) => w.avgMs ?? 0), 0.01);
 
-  for (let bitIndex = BIT_COUNT - 1; bitIndex >= 0; bitIndex--) {
-    const write = byIndex.get(bitIndex);
+  for (const pos of DISPLAY_POSITIONS) {
+    const write = byPos.get(pos);
     if (!write) continue;
     const row = document.createElement("tr");
-    const pct = (100 * write.avgMs) / maxMs;
-    const id0 = bitShaderId(generation, bitIndex, 0);
-    const id1 = bitShaderId(generation, bitIndex, 1);
+    if (write.kind === "ecc") row.className = "ecc-row";
 
-    const zeroCell =
-      write.bit === 0
-        ? createShaderCell(id0, `~${formatTime(write.avgMs)}`, "записан", "written", pct)
-        : createShaderCell(id0, "—", "не запускался", "skipped", 0);
-    const oneCell =
-      write.bit === 1
-        ? createShaderCell(id1, `~${formatTime(write.avgMs)}`, "записан", "written", pct)
-        : createShaderCell(id1, "—", "не запускался", "skipped", 0);
+    const shaderCell = write.compiled
+      ? createShaderCell(
+          write.shaderId,
+          `~${formatTime(write.avgMs)}`,
+          "записан",
+          "written",
+          (100 * write.avgMs) / maxMs,
+        )
+      : createShaderCell(write.shaderId, "—", "не запускался (0)", "skipped", 0);
 
-    row.append(createBitLabelCell(bitIndex), zeroCell, oneCell, createResultCell(write.bit, "батч"));
+    const note = write.compiled ? "скомпилирован" : "пропущен";
+    row.append(createBitLabelCell(write), shaderCell, createResultCell(write.bit, note));
     tbody.append(row);
   }
 
   element("migration-footer").hidden = true;
 }
 
-function renderReadMatrix(readGeneration, reads, skippedCount, probedShaderCount, footerMessage) {
-  const decodedCount = reads.filter((r) => r.bit !== null).length;
-  const earlyExitNote =
-    skippedCount > 0 ? ` · early-exit пропустил ${skippedCount}` : "";
-  element("bits-subtitle").textContent =
-    `В слоте #${readGeneration} проверено ${probedShaderCount} из ${BIT_SHADER_COUNT} битовых шейдеров${earlyExitNote}.`;
+function renderReadMatrix(readGeneration, reads, warmCount, eccNote, pollutedMode, footerMessage) {
+  element("bits-subtitle").textContent = pollutedMode
+    ? `В слоте #${readGeneration} закэшировано ${warmCount} из ${CODEWORD_BITS} шейдеров — код Хэмминга SECDED отклонил заполненный/повреждённый слот.`
+    : `В слоте #${readGeneration} проверен ${CODEWORD_BITS} шейдер (${warmCount} в кэше → «1», ${CODEWORD_BITS - warmCount} холодных → «0»). ${eccNote}`;
   element("bits-mode-badge").textContent =
-    `Слот #${readGeneration} · ${decodedCount}/${BIT_COUNT} бит · ${probedShaderCount}/${BIT_SHADER_COUNT} ш.`;
+    `Слот #${readGeneration} · ${warmCount}/${CODEWORD_BITS} кэш · ${eccNote}`;
 
   const tbody = element("bits-rows");
   tbody.replaceChildren();
 
   if (reads.length === 0) {
-    renderEmptyBitsMatrix("Чтение битовых шейдеров не выполнялось.");
+    renderEmptyBitsMatrix("Чтение шейдеров слота не выполнялось.");
     return;
   }
 
-  const maxMs = Math.max(
-    ...reads.flatMap((r) => [r.zero.totalMs, r.one ? r.one.totalMs : 0]),
-    0.01,
-  );
-  const byIndex = new Map(reads.map((r) => [r.bitIndex, r]));
+  const byPos = new Map(reads.map((r) => [r.pos, r]));
+  const maxMs = Math.max(...reads.map((r) => r.probe.totalMs), 0.01);
 
-  for (let bitIndex = BIT_COUNT - 1; bitIndex >= 0; bitIndex--) {
-    const read = byIndex.get(bitIndex);
+  for (const pos of DISPLAY_POSITIONS) {
+    const read = byPos.get(pos);
     if (!read) continue;
     const row = document.createElement("tr");
-    const id0 = read.zero.id;
-    const id1 = bitShaderId(readGeneration, bitIndex, 1);
+    if (read.kind === "ecc") row.className = "ecc-row";
 
-    const zeroPct = (100 * read.zero.totalMs) / maxMs;
-    const onePct = read.one ? (100 * read.one.totalMs) / maxMs : 0;
+    const pct = (100 * read.probe.totalMs) / maxMs;
+    let role;
+    let tag;
+    let note;
+    let displayBit = read.finalBit;
 
-    let zeroCell;
-    let oneCell;
-    let statusNote = "";
-
-    if (read.status === "early-exit") {
-      zeroCell = createShaderCell(id0, formatTime(read.zero.totalMs), "кэш", "cached", zeroPct);
-      oneCell = createShaderCell(id1, "пропущен", "early-exit", "early-exit", 0);
-      statusNote = "early-exit";
-    } else if (read.status === "decoded" || read.status === "weak") {
-      const fastRole = read.status === "decoded" ? "cached" : "warn";
-      const fastTag = read.status === "decoded" ? "кэш" : "быстрее";
-      zeroCell = createShaderCell(
-        id0,
-        formatTime(read.zero.totalMs),
-        read.bit === 0 ? fastTag : "компиляция",
-        read.bit === 0 ? fastRole : "cold",
-        zeroPct,
-      );
-      oneCell = createShaderCell(
-        id1,
-        formatTime(read.one.totalMs),
-        read.bit === 1 ? fastTag : "компиляция",
-        read.bit === 1 ? fastRole : "cold",
-        onePct,
-      );
-      statusNote = `Δ ${formatTime(read.diffMs)}`;
-    } else if (read.status === "both-warm") {
-      zeroCell = createShaderCell(id0, formatTime(read.zero.totalMs), "кэш", "warn", zeroPct);
-      oneCell = createShaderCell(id1, formatTime(read.one.totalMs), "кэш", "warn", onePct);
-      statusNote = "оба в кэше";
-    } else if (read.status === "both-cold") {
-      zeroCell = createShaderCell(id0, formatTime(read.zero.totalMs), "холодный", "warn", zeroPct);
-      oneCell = createShaderCell(id1, formatTime(read.one.totalMs), "холодный", "warn", onePct);
-      statusNote = "оба холодные";
+    if (pollutedMode) {
+      role = "warn";
+      tag = read.probe.state === "warm" ? "кэш" : read.probe.state === "cold" ? "холодный" : "сомнит.";
+      note = read.probe.state === "warm" ? "в кэше" : "холодный";
+      displayBit = null;
+    } else if (read.corrected) {
+      role = "corrected";
+      tag = "ECC исправлен";
+      note = `Хэмминг: ${read.rawBit} → ${read.finalBit}`;
+    } else if (read.probe.state === "warm") {
+      role = "cached";
+      tag = "кэш";
+      note = "кэш → 1";
+    } else if (read.probe.state === "cold") {
+      role = "cold";
+      tag = "компиляция";
+      note = "холодный → 0";
     } else {
-      zeroCell = createShaderCell(id0, formatTime(read.zero.totalMs), "неясно", "warn", zeroPct);
-      oneCell = createShaderCell(id1, formatTime(read.one.totalMs), "неясно", "warn", onePct);
-      statusNote = "шум";
+      role = "warn";
+      tag = "сомнит.";
+      note = `по порогу → ${read.finalBit}`;
     }
 
-    row.append(createBitLabelCell(bitIndex), zeroCell, oneCell, createResultCell(read.bit, statusNote));
+    row.append(
+      createBitLabelCell(read),
+      createShaderCell(read.probe.id, formatTime(read.probe.totalMs), tag, role, pct),
+      createResultCell(displayBit, note),
+    );
     tbody.append(row);
   }
 
@@ -422,7 +419,7 @@ function renderEmptyBitsMatrix(message) {
   tbody.replaceChildren();
   const row = document.createElement("tr");
   const cell = document.createElement("td");
-  cell.colSpan = 4;
+  cell.colSpan = 3;
   cell.className = "empty-cell";
   cell.textContent = message;
   row.append(cell);
@@ -469,20 +466,20 @@ async function handleFillActiveSlot() {
 
   const previewStatus = element("preview-status");
   previewStatus.hidden = false;
-  previewStatus.textContent = `Заполнение всех ${BIT_SHADER_COUNT} шейдеров слота #${targetSlot}…`;
+  previewStatus.textContent = `Заполнение всех ${CODEWORD_BITS} шейдеров слота #${targetSlot}…`;
 
   try {
-    const ids = allSlotBitShaderIds(targetSlot);
+    const ids = allSlotCodewordShaderIds(targetSlot);
     const summary = await activeCache.writeShaders(ids, ({ completed, total }) => {
       previewStatus.textContent = `Заполнение слота #${targetSlot}: ${completed}/${total} шейдеров…`;
     });
 
-    element("verdict").textContent = `Слот #${targetSlot} заполнен (${BIT_SHADER_COUNT}/${BIT_SHADER_COUNT})`;
+    element("verdict").textContent = `Слот #${targetSlot} заполнен (${CODEWORD_BITS}/${CODEWORD_BITS})`;
     element("verdict").dataset.tone = "warn";
     element("verdict-detail").textContent =
-      `Все ${BIT_SHADER_COUNT} битовых шейдеров слота #${targetSlot} скомпилированы в кэш за ${formatTime(summary.totalMs)} ` +
-      `(следующий маркер #${targetSlot + 1} не тронут). Нажмите «Перезагрузить тест», чтобы увидеть авто-переход на новый маркер и запись нового timestamp.`;
-    element("slot-badge").textContent = `Слот #${targetSlot} (50/50 тест)`;
+      `Все ${CODEWORD_BITS} шейдеров слота #${targetSlot} скомпилированы в кэш за ${formatTime(summary.totalMs)} ` +
+      `(следующий маркер #${targetSlot + 1} не тронут). Нажмите «Перезагрузить тест», чтобы проверить авто-переход на новый маркер.`;
+    element("slot-badge").textContent = `Слот #${targetSlot} (31/31 тест)`;
     previewStatus.hidden = true;
     activeSlot = null;
   } catch (error) {
@@ -503,7 +500,12 @@ async function runDetection() {
 
   const history = readHistory();
   renderHistory(history ?? []);
-  renderTimestampCard(null, null, new Date().getUTCFullYear(), `${BIT_COUNT} бит · ${BIT_SHADER_COUNT} шейдеров`);
+  renderTimestampCard(
+    null,
+    null,
+    new Date().getUTCFullYear(),
+    `${DATA_BIT_COUNT} бит + ${ECC_BIT_COUNT} ECC · ${CODEWORD_BITS} ш.`,
+  );
 
   const canvas = element("shader");
   const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false });
@@ -547,7 +549,7 @@ async function runDetection() {
 
   activeCache = report.cache;
   element("epoch-summary").textContent =
-    `Эпоха: 1 янв ${report.epoch.year} UTC · ${BIT_COUNT} бит · ${BIT_SHADER_COUNT} шейдеров`;
+    `Эпоха: 1 янв ${report.epoch.year} UTC · ${DATA_BIT_COUNT} бит + ${ECC_BIT_COUNT} ECC (${CODEWORD_BITS} ш.)`;
   element("run-duration").textContent = `GLSL ES 3.00 · ${formatTime(report.elapsedMs)}`;
 
   const marker0 = report.markerProbes[0];
@@ -568,36 +570,44 @@ async function runDetection() {
     verdict.dataset.tone = "first";
     detail.textContent =
       `Маркер присутствия #0 компилировался с нуля (${formatTime(marker0?.probe.totalMs ?? 0)}). ` +
-      `В кэш GPU записан 25-битный timestamp текущего визита (${BIT_COUNT} шейдеров за ${formatTime(report.writeSummary.totalMs)}).`;
-    renderTimestampCard(report.unixSec, report.offsetSec, report.epoch.year, "слот #0 · записан");
+      `Записано ${report.onesCount} «1»-шейдеров из ${CODEWORD_BITS} за ${formatTime(report.writeSummary.totalMs)} (${report.zerosCount} нулей не запускались).`;
+    renderTimestampCard(report.unixSec, report.offsetSec, report.epoch.year, `слот #0 · ${report.onesCount} ш.`);
     element("slot-badge").textContent = "Слот #0 (активен)";
-    renderWriteMatrix(report.generation, report.unixSec, report.writes, report.writeSummary);
+    renderWriteMatrix(
+      report.generation,
+      report.unixSec,
+      report.writes,
+      report.onesCount,
+      report.zerosCount,
+      report.writeSummary,
+    );
   } else if (report.kind === "return") {
     historyUnixSec = report.unixSec;
     slotLabel = `#${report.readGeneration} → #${report.writtenGeneration}`;
     activeSlot = report.writtenGeneration;
+    const correctedLabel =
+      report.correctedMeta ? `ECC исправил 1 бит (${report.correctedMeta.label})` : "ECC: 0 ошибок";
     verdict.textContent = "Повторный визит · опознан";
-    verdict.dataset.tone = report.confidence === "high" ? "return" : "warn";
-    detail.textContent =
-      report.confidence === "high"
-        ? `Маркер сработал из кэша. Из слота #${report.readGeneration} восстановлено время самого первого входа и перенесено в слот #${report.writtenGeneration}.`
-        : `Время первого входа восстановлено из слота #${report.readGeneration} и перенесено в слот #${report.writtenGeneration}, но часть бит имела слабый запас по времени.`;
+    verdict.dataset.tone = "return";
+    detail.textContent = report.correctedMeta
+      ? `Маркер сработал из кэша. Из слота #${report.readGeneration} восстановлено время первого входа (код Хэмминга автоматически исправил сбой в ${report.correctedMeta.label}) и перенесено в слот #${report.writtenGeneration}.`
+      : `Маркер сработал из кэша. Из ${CODEWORD_BITS} шейдеров слота #${report.readGeneration} восстановлено время самого первого входа и перенесено в слот #${report.writtenGeneration}.`;
     renderTimestampCard(
       report.unixSec,
       report.offsetSec,
       report.epoch.year,
-      `слот #${report.readGeneration} → #${report.writtenGeneration}`,
+      `слот #${report.readGeneration} → #${report.writtenGeneration} · ${correctedLabel}`,
     );
     element("slot-badge").textContent = `Слот #${report.writtenGeneration} (активен)`;
     const migrationNote =
       `Copy-on-read: исходный timestamp (${fullDateFormat.format(report.unixSec * 1000)}) перенесён в слот #${report.writtenGeneration} ` +
-      `— ${BIT_COUNT} шейдеров записаны батчами по ${report.migrationSummary.batchSize} за ${formatTime(report.migrationSummary.totalMs)}. ` +
-      `Следующий визит прочитает слот #${report.writtenGeneration}.`;
+      `— скомпилировано только ${report.migrationOnesCount} «1»-шейдеров за ${formatTime(report.migrationSummary.totalMs)}.`;
     renderReadMatrix(
       report.readGeneration,
       report.reads,
-      report.skippedCount,
-      report.probedShaderCount,
+      report.warmCount,
+      correctedLabel,
+      false,
       migrationNote,
     );
   } else if (report.kind === "reseeded") {
@@ -607,13 +617,13 @@ async function runDetection() {
     verdict.textContent = `Установлен новый маркер #${report.writtenGeneration}`;
     verdict.dataset.tone = "warn";
     const reasonText = {
-      "polluted-slot": `Все ${BIT_SHADER_COUNT} битовых шейдеров слота #${report.readGeneration} уже были в кэше — невозможно определить исходное время входа.`,
-      "empty-slot": `Маркер слота #${report.readGeneration} в кэше, но все ${BIT_SHADER_COUNT} битовых шейдеров оказались холодными (предыдущая запись прервалась).`,
-      "partial-decode": `Маркер сработал, но не все ${BIT_COUNT} бит слота #${report.readGeneration} удалось уверенно декодировать.`,
+      "polluted-slot": `В слоте #${report.readGeneration} уже закэшировано ${report.warmCount}/${CODEWORD_BITS} шейдеров — исходное время входа восстановить нельзя.`,
+      "empty-slot": `Маркер слота #${report.readGeneration} в кэше, но слот пуст (${report.coldCount}/${CODEWORD_BITS} холодных — предыдущая запись прервалась).`,
+      "double-error": `Код Хэмминга SECDED обнаружил множественную ошибку (≥2 бит) в слоте #${report.readGeneration}.`,
       "out-of-range": `Считанный из слота #${report.readGeneration} timestamp вышел за допустимый диапазон текущего года.`,
     }[report.reason];
     detail.textContent =
-      `${reasonText} Установлен маркер присутствия #${report.writtenGeneration} и записан новый 25-битный timestamp.`;
+      `${reasonText} Установлен маркер присутствия #${report.writtenGeneration} и записан свежий 25-битный timestamp.`;
     renderTimestampCard(
       report.unixSec,
       report.offsetSec,
@@ -623,12 +633,13 @@ async function runDetection() {
     element("slot-badge").textContent = `Слот #${report.writtenGeneration} (перезаписан)`;
     const reseedNote =
       `Переход на маркер #${report.writtenGeneration}: старый слот #${report.readGeneration} непригоден (${report.reason}), ` +
-      `поэтому записан свежий timestamp (${fullDateFormat.format(report.unixSec * 1000)}) — ${BIT_COUNT} шейдеров за ${formatTime(report.reseedSummary.totalMs)}.`;
+      `записан свежий timestamp (${fullDateFormat.format(report.unixSec * 1000)}) — ${report.reseedOnesCount} «1»-шейдеров за ${formatTime(report.reseedSummary.totalMs)}.`;
     renderReadMatrix(
       report.readGeneration,
       report.reads,
-      report.skippedCount,
-      report.probedShaderCount,
+      report.warmCount,
+      `ECC: ${report.reason}`,
+      true,
       reseedNote,
     );
   } else if (report.kind === "corrupted") {

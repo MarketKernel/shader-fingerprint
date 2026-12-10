@@ -1,15 +1,26 @@
-export const BIT_COUNT = 25;
-export const BIT_SHADER_COUNT = BIT_COUNT * 2;
-export const SHADERS_PER_SLOT = 1 + BIT_SHADER_COUNT;
+export const DATA_BIT_COUNT = 25;
+export const ECC_BIT_COUNT = 6;
+export const CODEWORD_BITS = DATA_BIT_COUNT + ECC_BIT_COUNT; // 31 shaders per slot (positions 0..30)
+export const SHADERS_PER_SLOT = 1 + CODEWORD_BITS; // 32 IDs per slot: 1 marker + 31 bit shaders
 export const MAX_GENERATIONS = 64;
 export const MAX_YEAR_OFFSET_SEC = 366 * 86_400;
 export const WRITE_BATCH_SIZE = 6;
 
-const PREVIEW_SHADER_ID = -1;
 const CALIBRATION_ID_BASE = 1_000_000_000;
 const CALIBRATION_ID_SPAN = 1_000_000_000;
-const EARLY_EXIT_MIN_COLD_CONFIRMED = 2;
-const EARLY_EXIT_MAX_WARM_POS = 0.32;
+
+/**
+ * Extended Hamming (31, 25) SECDED layout across positions 0..30:
+ * - Position 0: overall even parity across all 31 bits (0..30).
+ * - Positions 1, 2, 4, 8, 16: Hamming parity bits (even parity over positions 1..30 with matching bit set).
+ * - Remaining 25 positions in 3..30: 25-bit payload (offsetSec + 1, MSB-safe positive integer).
+ */
+export const HAMMING_PARITY_POSITIONS = [1, 2, 4, 8, 16];
+export const DATA_POSITIONS = [
+  3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+];
+
+const DATA_BIT_BY_POS = new Map(DATA_POSITIONS.map((pos, bitIndex) => [pos, bitIndex]));
 
 const vertexSource = /* glsl */ `#version 300 es
 void main() {
@@ -41,7 +52,7 @@ export function isValidOffsetSec(offsetSec, epochUnixSec) {
     return false;
   }
   const nowOffset = getCurrentOffsetSec(epochUnixSec);
-  // Allow small clock skew (+120s) while rejecting corrupted upper bits.
+  // Allow minor clock skew (+120s) while catching impossible/future timestamps.
   return offsetSec <= nowOffset + 120;
 }
 
@@ -49,38 +60,161 @@ export function markerShaderId(generation) {
   return generation * SHADERS_PER_SLOT;
 }
 
-export function bitShaderId(generation, bitIndex, bitValue) {
-  return generation * SHADERS_PER_SLOT + 1 + bitIndex * 2 + bitValue;
+export function codewordShaderId(generation, position) {
+  return generation * SHADERS_PER_SLOT + 1 + position;
+}
+
+export function allSlotCodewordShaderIds(generation) {
+  const ids = [];
+  for (let pos = 0; pos < CODEWORD_BITS; pos++) {
+    ids.push(codewordShaderId(generation, pos));
+  }
+  return ids;
+}
+
+export function describeCodewordPosition(pos) {
+  if (pos === 0) {
+    return { kind: "ecc", label: "ECC P0", detail: "общая чётность", dataBitIndex: null };
+  }
+  if (HAMMING_PARITY_POSITIONS.includes(pos)) {
+    return { kind: "ecc", label: `ECC P${pos}`, detail: `Хэмминг (поз. ${pos})`, dataBitIndex: null };
+  }
+  const dataBitIndex = DATA_BIT_BY_POS.get(pos) ?? null;
+  return { kind: "data", label: `Бит ${dataBitIndex}`, detail: `поз. ${pos}`, dataBitIndex };
 }
 
 export function bitsFromOffset(offsetSec) {
   const bits = [];
-  for (let bitIndex = 0; bitIndex < BIT_COUNT; bitIndex++) {
+  for (let bitIndex = 0; bitIndex < DATA_BIT_COUNT; bitIndex++) {
     bits.push(((offsetSec >> bitIndex) & 1) === 1 ? 1 : 0);
   }
   return bits;
 }
 
-export function offsetToWriteSpecs(generation, offsetSec) {
-  const specs = [];
-  for (let bitIndex = 0; bitIndex < BIT_COUNT; bitIndex++) {
-    const bit = ((offsetSec >> bitIndex) & 1) === 1 ? 1 : 0;
-    specs.push({
-      bitIndex,
-      bit,
-      shaderId: bitShaderId(generation, bitIndex, bit),
-    });
+/**
+ * Encodes a 25-bit timestamp offset (stored as payload = offsetSec + 1 so 0 is reserved
+ * for empty slots) into a 31-bit Extended Hamming SECDED codeword (positions 0..30).
+ */
+export function encodeHammingSECDED(offsetSec) {
+  const payload = offsetSec + 1;
+  if (!Number.isInteger(payload) || payload <= 0 || payload >= (1 << DATA_BIT_COUNT)) {
+    throw new RangeError(`Недопустимое смещение timestamp: ${offsetSec}`);
   }
-  return specs;
+
+  const bits = new Array(CODEWORD_BITS).fill(0);
+
+  for (let bitIndex = 0; bitIndex < DATA_BIT_COUNT; bitIndex++) {
+    bits[DATA_POSITIONS[bitIndex]] = ((payload >> bitIndex) & 1) === 1 ? 1 : 0;
+  }
+
+  for (const parityPos of HAMMING_PARITY_POSITIONS) {
+    let parity = 0;
+    for (let pos = 1; pos < CODEWORD_BITS; pos++) {
+      if ((pos & parityPos) !== 0 && pos !== parityPos) {
+        parity ^= bits[pos];
+      }
+    }
+    bits[parityPos] = parity;
+  }
+
+  let overall = 0;
+  for (let pos = 1; pos < CODEWORD_BITS; pos++) {
+    overall ^= bits[pos];
+  }
+  bits[0] = overall;
+
+  return bits;
 }
 
-export function allSlotBitShaderIds(generation) {
-  const ids = [];
-  for (let bitIndex = 0; bitIndex < BIT_COUNT; bitIndex++) {
-    ids.push(bitShaderId(generation, bitIndex, 0));
-    ids.push(bitShaderId(generation, bitIndex, 1));
+/**
+ * Decodes a 31-bit Extended Hamming SECDED codeword:
+ * - 0 errors: exact decode.
+ * - 1 error (positions 0..30): automatically corrects the flipped bit.
+ * - 2+ errors (including all-ones 31/31 and 30/31 polluted slots): returns uncorrectable.
+ */
+export function decodeHammingSECDED(rawBits) {
+  if (!Array.isArray(rawBits) || rawBits.length !== CODEWORD_BITS) {
+    throw new RangeError(`Ожидалось ${CODEWORD_BITS} бит.`);
   }
-  return ids;
+
+  const bits = rawBits.map((b) => (b ? 1 : 0));
+
+  let syndrome = 0;
+  for (const parityPos of HAMMING_PARITY_POSITIONS) {
+    let parity = 0;
+    for (let pos = 1; pos < CODEWORD_BITS; pos++) {
+      if ((pos & parityPos) !== 0) {
+        parity ^= bits[pos];
+      }
+    }
+    if (parity !== 0) {
+      syndrome |= parityPos;
+    }
+  }
+
+  let overallParity = 0;
+  for (let pos = 0; pos < CODEWORD_BITS; pos++) {
+    overallParity ^= bits[pos];
+  }
+
+  let status = "ok";
+  let correctedPos = null;
+
+  if (syndrome === 0 && overallParity === 0) {
+    status = "ok";
+  } else if (syndrome === 0 && overallParity === 1) {
+    bits[0] ^= 1;
+    correctedPos = 0;
+    status = "corrected";
+  } else if (syndrome >= 1 && syndrome < CODEWORD_BITS && overallParity === 1) {
+    bits[syndrome] ^= 1;
+    correctedPos = syndrome;
+    status = "corrected";
+  } else {
+    // Either syndrome === 31 (out of 0..30 range, e.g. 31/31 all-ones) or
+    // overallParity === 0 with non-zero syndrome (double-bit error, e.g. 30/31).
+    return {
+      ok: false,
+      status: "uncorrectable",
+      syndrome,
+      overallParity,
+      correctedPos: null,
+      payload: null,
+      offsetSec: null,
+      bits,
+    };
+  }
+
+  let payload = 0;
+  for (let bitIndex = 0; bitIndex < DATA_BIT_COUNT; bitIndex++) {
+    if (bits[DATA_POSITIONS[bitIndex]] === 1) {
+      payload |= 1 << bitIndex;
+    }
+  }
+
+  if (payload === 0) {
+    return {
+      ok: false,
+      status: "empty",
+      syndrome,
+      overallParity,
+      correctedPos,
+      payload: 0,
+      offsetSec: null,
+      bits,
+    };
+  }
+
+  return {
+    ok: true,
+    status,
+    syndrome,
+    overallParity,
+    correctedPos,
+    payload,
+    offsetSec: payload - 1,
+    bits,
+  };
 }
 
 function mix32(value) {
@@ -92,7 +226,7 @@ function mix32(value) {
 
 function seedFromId(id, epochYear) {
   const mixedA = mix32((id ^ Math.imul(epochYear, 0x9e3779b1)) | 0);
-  const mixedB = mix32((Math.imul(id + 1, 0x85ebca6b) ^ Math.imul(epochYear + 7, 0x27d4eb2d)) | 0);
+  const mixedB = mix32((Math.imul(id + 1, 0x85ebca6b) ^ Math.imul(epochYear + 13, 0x27d4eb2d)) | 0);
   const seedX = 0.25 + (mixedA / 4_294_967_296) * 4.5;
   const seedY = 0.25 + (mixedB / 4_294_967_296) * 4.5;
   return [seedX, seedY];
@@ -104,11 +238,11 @@ function randomCalibrationId() {
 }
 
 /**
- * Deterministically builds a GLSL ES 3.00 fragment shader for any integer ID.
- * The shader is compile-heavy (rich raymarching + normals + shading AST) yet
- * draw-light during probing because probes pass maxSteps = 1 on a 1x1 viewport.
+ * Compact compile-tuned probe shader (~15-20 ms cold compile vs ~1.5-2 ms cached hit).
+ * Executes 1x1 pixel with maxSteps = 1 so draw overhead stays near zero while the
+ * GPU compiler still optimizes the full branchy SDF/shading AST for each unique shaderId.
  */
-export function shaderSourceFromId(id, epochYear) {
+export function probeShaderSourceFromId(id, epochYear) {
   const [seedX, seedY] = seedFromId(id, epochYear);
   const seed = `${seedX.toFixed(7)}, ${seedY.toFixed(7)}`;
 
@@ -118,9 +252,69 @@ uniform vec2 resolution;
 uniform int maxSteps;
 out vec4 color;
 
+const int shaderScheme = 3;
 const int shaderId = ${id};
 const int shaderEpochYear = ${epochYear};
 const vec2 seed = vec2(${seed});
+const mat2 tilt = mat2(0.73, -0.68, 0.68, 0.73);
+const mat2 roll = mat2(0.92, 0.392, -0.392, 0.92);
+
+float field(vec3 p) {
+  p.xy = roll * p.xy;
+  p.yz = tilt * p.yz;
+  float idBias = float(shaderId & 1023) * 0.000019 + float((shaderEpochYear + shaderScheme) & 255) * 0.000013;
+  float ring = length(p.xz) - 0.96;
+  float angle = atan(p.z, p.x);
+  float wave = sin(angle * 5.0 + p.y * 6.0 + seed.x + idBias)
+    + 0.6 * cos(angle * 3.0 - p.y * 4.0 - seed.y);
+  return length(vec2(ring, p.y)) - (0.34 + 0.072 * wave);
+}
+
+void main() {
+  vec2 uv = (2.0 * gl_FragCoord.xy - resolution) / max(resolution.y, 1.0);
+  float phase = float(shaderId & 255) * 0.00031;
+  vec3 acc = vec3(0.05, 0.03, 0.08) + vec3(seed.x, seed.y, phase) * 0.0002;
+  vec3 origin = vec3(0.0, 0.0, 4.5);
+  vec3 dir = normalize(vec3(uv, -2.8));
+  float t = 2.6;
+  bool hit = false;
+
+  for (int i = 0; i < 24; i++) {
+    if (i >= maxSteps) break;
+    float d = field(origin + dir * t);
+    if (d < 0.002) {
+      hit = true;
+      break;
+    }
+    t += d * 0.72;
+    if (t > 6.2) break;
+  }
+
+  if (hit) {
+    vec3 p = origin + dir * t;
+    float a = atan(p.z, p.x);
+    float b = atan(p.y, length(p.xz) - 0.96);
+    float stripe = 0.5 + 0.5 * cos(23.0 * b + 7.0 * a + sin(a * 5.0 + seed.y) * 1.9);
+    float aa = clamp(fwidth(stripe) * 0.35, 0.04, 0.4);
+    float band = smoothstep(0.68 - aa, 0.68 + aa, stripe);
+    float spec = pow(max(dot(normalize(p), normalize(vec3(-0.6, 0.85, 0.9) - dir)), 0.0), 16.0);
+    acc += vec3(0.58, 0.34, 0.96) * (0.25 + 0.55 * band) + vec3(0.8, 0.6, 1.0) * (0.3 * spec);
+  }
+
+  color = vec4(acc, 1.0);
+}
+`;
+}
+
+/**
+ * Full-quality decorative preview shader (rendered once on the visible canvas).
+ */
+const previewFragmentSource = /* glsl */ `#version 300 es
+precision highp float;
+uniform vec2 resolution;
+out vec4 color;
+
+const vec2 seed = vec2(0.4136791, 0.6724231);
 const mat2 tilt = mat2(0.73, -0.68, 0.68, 0.73);
 const mat2 roll = mat2(0.92, 0.392, -0.392, 0.92);
 
@@ -132,10 +326,9 @@ vec3 objectSpace(vec3 p) {
 
 float surface(vec3 p) {
   vec3 q = objectSpace(p);
-  float idBias = float(shaderId & 1023) * 0.000017 + float(shaderEpochYear & 255) * 0.000011;
   float ring = length(q.xz) - 0.96;
   float angle = atan(q.z, q.x);
-  float rib = sin(angle * 5.0 + q.y * 6.0 + seed.x + idBias);
+  float rib = sin(angle * 5.0 + q.y * 6.0 + seed.x);
   float tube = 0.34 + 0.079 * rib + 0.048 * cos(angle * 3.0 - seed.y);
   return length(vec2(ring, q.y)) - tube;
 }
@@ -150,16 +343,14 @@ vec3 normalAt(vec3 p) {
 }
 
 vec3 background(vec2 uv) {
-  float idPhase = float(shaderId & 255) * 0.00023;
-  vec2 grid = abs(fract(uv * 21.0 + 0.5 + idPhase) - 0.5);
+  vec2 grid = abs(fract(uv * 21.0 + 0.5) - 0.5);
   float dots = 1.0 - smoothstep(0.035, 0.098, length(grid));
   float halo = exp(-1.55 * dot(uv, uv));
   float side = exp(-3.3 * dot(uv + vec2(0.47, 0.17), uv + vec2(0.47, 0.17)));
   return vec3(0.044, 0.031, 0.077)
     + halo * vec3(0.076, 0.031, 0.126)
     + side * vec3(0.071, 0.02, 0.079)
-    + dots * vec3(0.074, 0.054, 0.102)
-    + vec3(seed.x, seed.y, idPhase) * 0.0001;
+    + dots * vec3(0.074, 0.054, 0.102);
 }
 
 void main() {
@@ -171,7 +362,6 @@ void main() {
   bool hit = false;
 
   for (int step = 0; step < 72; step++) {
-    if (step >= maxSteps) break;
     float distanceToSurface = surface(origin + direction * travel);
     if (distanceToSurface < 0.0017) {
       hit = true;
@@ -211,10 +401,34 @@ void main() {
   color = vec4(outputColor, 1.0);
 }
 `;
+
+// MessageChannel avoids Chrome's 4 ms minimum clamp on nested setTimeout(0) calls.
+const yieldQueue = [];
+const yieldChannel = typeof MessageChannel !== "undefined" ? new MessageChannel() : null;
+if (yieldChannel) {
+  yieldChannel.port1.onmessage = () => {
+    const resolve = yieldQueue.shift();
+    if (resolve) resolve();
+  };
 }
 
 function nextTick() {
-  return new Promise((resolve) => window.setTimeout(resolve, 0));
+  if (!yieldChannel) {
+    return new Promise((resolve) => window.setTimeout(resolve, 0));
+  }
+  return new Promise((resolve) => {
+    yieldQueue.push(resolve);
+    yieldChannel.port2.postMessage(null);
+  });
+}
+
+let lastUiYield = 0;
+async function yieldIfDue(intervalMs = 32) {
+  const now = performance.now();
+  if (now - lastUiYield >= intervalMs) {
+    lastUiYield = now;
+    await nextTick();
+  }
 }
 
 function startProgramBuild(gl, fragmentSource) {
@@ -267,9 +481,11 @@ function drawProgram(gl, program, width, height, maxSteps) {
   if (resolutionLoc !== null) {
     gl.uniform2f(resolutionLoc, width, height);
   }
-  const maxStepsLoc = gl.getUniformLocation(program, "maxSteps");
-  if (maxStepsLoc !== null) {
-    gl.uniform1i(maxStepsLoc, maxSteps);
+  if (maxSteps !== null) {
+    const maxStepsLoc = gl.getUniformLocation(program, "maxSteps");
+    if (maxStepsLoc !== null) {
+      gl.uniform1i(maxStepsLoc, maxSteps);
+    }
   }
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
@@ -282,8 +498,6 @@ function sampleFragmentSource(gl, fragmentSource) {
     verifyProgramLinked(gl, handle);
     const linked = performance.now();
 
-    // Probe executes 1x1 pixel with maxSteps = 1 so draw time stays near zero
-    // while the compiler still processes the full shader AST and caches the binary.
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(0, 0, 1, 1);
     drawProgram(gl, handle.program, 1, 1, 1);
@@ -318,50 +532,16 @@ export function classifyTiming(ms, calibration) {
   return { state: "uncertain", position };
 }
 
-export function classifyBitPair(bitIndex, zero, one, calibration) {
-  const fastMs = Math.min(zero.totalMs, one.totalMs);
-  const slowMs = Math.max(zero.totalMs, one.totalMs);
-  const diffMs = slowMs - fastMs;
-  const gap = calibration.gapMs;
-  const warmMs = calibration.warm.totalMs;
-
-  if (!calibration.distinguishable || gap <= 0) {
-    return { bitIndex, zero, one, bit: null, status: "uncertain", diffMs };
-  }
-
-  const fastPos = (fastMs - warmMs) / gap;
-  const slowPos = (slowMs - warmMs) / gap;
-  const winner = zero.totalMs < one.totalMs ? 0 : 1;
-
-  if (fastPos <= 0.42 && slowPos >= 0.58 && diffMs >= Math.max(1, gap * 0.35)) {
-    return { bitIndex, zero, one, bit: winner, status: "decoded", diffMs };
-  }
-
-  if (fastPos <= 0.46 && slowPos >= 0.46 && diffMs >= Math.max(1, gap * 0.22)) {
-    return { bitIndex, zero, one, bit: winner, status: "weak", diffMs };
-  }
-
-  if (slowPos <= 0.46) {
-    return { bitIndex, zero, one, bit: null, status: "both-warm", diffMs };
-  }
-
-  if (fastPos >= 0.54) {
-    return { bitIndex, zero, one, bit: null, status: "both-cold", diffMs };
-  }
-
-  return { bitIndex, zero, one, bit: null, status: "uncertain", diffMs };
-}
-
 /**
- * Creates a shader-cache engine centered around a single primitive:
- *   probeShader(id) -> compiles/runs shader #id and reports whether it hit GPU cache.
+ * Core shader-cache engine centered around a single primitive:
+ *   probeShader(id) -> generates shader #id, compiles & draws 1x1, and reports cache status.
  */
 export function createShaderCache(gl, epochYear) {
   const parallelExt = gl.getExtension("KHR_parallel_shader_compile");
   let calibration = null;
 
   function sampleById(id) {
-    return sampleFragmentSource(gl, shaderSourceFromId(id, epochYear));
+    return sampleFragmentSource(gl, probeShaderSourceFromId(id, epochYear));
   }
 
   async function calibrate(onProgress) {
@@ -398,8 +578,8 @@ export function createShaderCache(gl, epochYear) {
   }
 
   /**
-   * Core primitive: generates shader from integer `id`, compiles & executes 1x1,
-   * and determines whether it was already present in the GPU shader cache.
+   * Generates shader from integer `id`, compiles & executes 1x1,
+   * and determines whether it was already cached by the GPU.
    */
   function probeShader(id) {
     const timing = sampleById(id);
@@ -415,8 +595,7 @@ export function createShaderCache(gl, epochYear) {
   }
 
   /**
-   * Compiles and draws a list of shader IDs in parallel batches (used for writes
-   * where individual per-shader timing isn't needed).
+   * Compiles and draws a list of shader IDs in batches (only the 1-bits need to be compiled!).
    */
   async function writeShaders(ids, onProgress) {
     const startedAll = performance.now();
@@ -428,9 +607,8 @@ export function createShaderCache(gl, epochYear) {
       const pending = [];
 
       try {
-        // Queue compile + link for the full batch so browser worker threads run in parallel.
         for (const id of chunk) {
-          pending.push({ id, handle: startProgramBuild(gl, shaderSourceFromId(id, epochYear)) });
+          pending.push({ id, handle: startProgramBuild(gl, probeShaderSourceFromId(id, epochYear)) });
         }
 
         if (parallelExt) {
@@ -483,11 +661,11 @@ export function createShaderCache(gl, epochYear) {
   }
 
   function drawPreview() {
-    const handle = startProgramBuild(gl, shaderSourceFromId(PREVIEW_SHADER_ID, epochYear));
+    const handle = startProgramBuild(gl, previewFragmentSource);
     try {
       verifyProgramLinked(gl, handle);
       gl.disable(gl.SCISSOR_TEST);
-      drawProgram(gl, handle.program, gl.drawingBufferWidth, gl.drawingBufferHeight, 72);
+      drawProgram(gl, handle.program, gl.drawingBufferWidth, gl.drawingBufferHeight, null);
     } finally {
       gl.useProgram(null);
       destroyProgramHandle(gl, handle);
@@ -508,43 +686,67 @@ export function createShaderCache(gl, epochYear) {
   };
 }
 
-async function writeOffsetToSlot(cache, generation, offsetSec, phaseLabel, onProgress) {
-  const specs = offsetToWriteSpecs(generation, offsetSec);
-  const ids = specs.map((spec) => spec.shaderId);
+/**
+ * Writes ONLY the 1-bits of the 31-bit Hamming SECDED codeword into `generation`.
+ * 0-bits are skipped completely (zero shaders compiled for 0s).
+ */
+async function writeCodewordToSlot(cache, generation, offsetSec, phaseLabel, onProgress) {
+  const codeword = encodeHammingSECDED(offsetSec);
+  const oneSpecs = [];
+  for (let pos = 0; pos < CODEWORD_BITS; pos++) {
+    if (codeword[pos] === 1) {
+      oneSpecs.push({ pos, shaderId: codewordShaderId(generation, pos) });
+    }
+  }
 
-  const summary = await cache.writeShaders(ids, ({ completed, total }) => {
-    onProgress?.({
-      phase: "write",
-      label: `${phaseLabel} (слот #${generation}): ${completed}/${total} шейдеров…`,
-      current: completed,
-      total,
-    });
-  });
+  const summary = await cache.writeShaders(
+    oneSpecs.map((spec) => spec.shaderId),
+    ({ completed, total }) => {
+      onProgress?.({
+        phase: "write",
+        label: `${phaseLabel} (слот #${generation}): ${completed}/${total} «1»-шейдеров…`,
+        current: completed,
+        total,
+      });
+    },
+  );
 
   const timingById = new Map(summary.items.map((item) => [item.id, item]));
-  const writes = specs.map((spec) => {
-    const item = timingById.get(spec.shaderId);
+  const writes = codeword.map((bit, pos) => {
+    const shaderId = codewordShaderId(generation, pos);
+    const item = timingById.get(shaderId);
     return {
-      bitIndex: spec.bitIndex,
-      bit: spec.bit,
-      shaderId: spec.shaderId,
-      avgMs: item?.avgMs ?? 0,
-      batchMs: item?.batchMs ?? 0,
+      pos,
+      bit,
+      shaderId,
+      compiled: bit === 1,
+      avgMs: item?.avgMs ?? null,
+      batchMs: item?.batchMs ?? null,
+      ...describeCodewordPosition(pos),
     };
   });
 
-  return { writes, summary };
+  return {
+    codeword,
+    writes,
+    onesCount: oneSpecs.length,
+    zerosCount: CODEWORD_BITS - oneSpecs.length,
+    summary,
+  };
 }
 
 /**
- * Full client-only first-visit timestamp protocol built purely on probeShader(id) + writeShaders(ids):
+ * Full client-only first-visit timestamp protocol (1 shader per bit + Hamming SECDED):
  * 1. Calibrate GPU shader cache timings.
  * 2. Probe presence marker #0:
- *    - Cold -> first visit! Write 25-bit timestamp offset (from Jan 1 UTC) into slot #0.
+ *    - Cold -> first visit! Encode 25-bit timestamp into 31-bit Hamming SECDED codeword
+ *      and compile ONLY the 1-bits (~15 shaders on average).
  *    - Warm -> scan markers #1, #2... until first cold marker `g` (which sets marker `g`).
- *      Read slot `g - 1` (50 shaders with early-exit on confirmed warm `0`-bits):
- *      - Decoded & valid -> preserve original first-visit timestamp via copy-on-read into slot `g`.
- *      - Polluted (50/50 cached) / empty / corrupted -> marker `g` is now set; write fresh timestamp into slot `g`.
+ *      Probe all 31 shaders of slot `g - 1` (warm = 1, cold = 0):
+ *      - Valid (0 errors or 1 bit auto-corrected by Hamming) -> preserve original first-visit
+ *        timestamp via copy-on-read into slot `g` (compiling only 1-bits).
+ *      - Polluted (31/31 or 30/31 warm), empty (0), 2+ bit error, or out-of-range ->
+ *        marker `g` is already set; write fresh timestamp into slot `g`.
  */
 export async function detectFirstVisitTimestamp(gl, options = {}) {
   const { onProgress } = options;
@@ -582,15 +784,15 @@ export async function detectFirstVisitTimestamp(gl, options = {}) {
     };
   }
 
-  // Branch A: First visit (marker #0 was cold and has just been cached).
+  // Branch A: First visit (marker #0 compiled cold and is now cached).
   if (!marker0.cached) {
     const offsetSec = getCurrentOffsetSec(epoch.epochUnixSec);
     const unixSec = epoch.epochUnixSec + offsetSec;
-    const { writes, summary } = await writeOffsetToSlot(
+    const writeResult = await writeCodewordToSlot(
       cache,
       0,
       offsetSec,
-      "Запись 25-битного timestamp",
+      "Запись timestamp (только биты «1»)",
       onProgress,
     );
 
@@ -603,14 +805,16 @@ export async function detectFirstVisitTimestamp(gl, options = {}) {
       generation: 0,
       offsetSec,
       unixSec,
-      writes,
-      writeSummary: summary,
+      writes: writeResult.writes,
+      onesCount: writeResult.onesCount,
+      zerosCount: writeResult.zerosCount,
+      writeSummary: writeResult.summary,
       elapsedMs: performance.now() - startedTotal,
     };
   }
 
-  // Branch B: Returning browser. Find the first cold marker `g` -> active slot is `g - 1`,
-  // and probing `g` automatically installs presence marker `g` for copy-on-read / reseed.
+  // Branch B: Returning browser. Find first cold marker `g` -> active slot is `g - 1`,
+  // and probing `g` automatically installs presence marker `g`.
   let readGeneration = -1;
   let nextGeneration = -1;
   const midpoint = calibration.warm.totalMs + calibration.gapMs * 0.5;
@@ -645,95 +849,73 @@ export async function detectFirstVisitTimestamp(gl, options = {}) {
       readGeneration: MAX_GENERATIONS,
       nextGeneration: MAX_GENERATIONS,
       reads: [],
-      skippedCount: 0,
       elapsedMs: performance.now() - startedTotal,
     };
   }
 
-  // Read the 25 bits (MSB -> LSB) using probeShader(id) with early-exit optimization.
-  // Early-exit triggers only after >= 2 cold shaders are confirmed in this slot so a
-  // fully polluted (50/50 cached) slot is never mistaken for all-zero bits.
+  // Probe all 31 shaders of readGeneration (warm = 1, cold = 0).
   const reads = [];
-  let coldSeenCount = 0;
-  let earlyExitEnabled = true;
-  let skippedCount = 0;
-  let probedShaderCount = 0;
+  const rawBits = new Array(CODEWORD_BITS).fill(0);
+  let warmCount = 0;
+  let coldCount = 0;
+  let uncertainCount = 0;
 
-  for (let bitIndex = BIT_COUNT - 1; bitIndex >= 0; bitIndex--) {
-    const step = BIT_COUNT - bitIndex;
+  for (let pos = 0; pos < CODEWORD_BITS; pos++) {
     onProgress?.({
       phase: "read",
-      label: `Чтение бита ${step}/${BIT_COUNT} (слот #${readGeneration})…`,
-      current: step,
-      total: BIT_COUNT,
+      label: `Чтение шейдера ${pos + 1}/${CODEWORD_BITS} (слот #${readGeneration})…`,
+      current: pos + 1,
+      total: CODEWORD_BITS,
     });
-    await nextTick();
+    await yieldIfDue();
 
-    const zero = cache.probeShader(bitShaderId(readGeneration, bitIndex, 0));
-    probedShaderCount += 1;
-
-    const canEarlyExit =
-      earlyExitEnabled &&
-      coldSeenCount >= EARLY_EXIT_MIN_COLD_CONFIRMED &&
-      zero.state === "warm" &&
-      zero.position <= EARLY_EXIT_MAX_WARM_POS;
-
-    if (canEarlyExit) {
-      skippedCount += 1;
-      reads.push({
-        bitIndex,
-        zero,
-        one: null,
-        bit: 0,
-        status: "early-exit",
-        diffMs: null,
-      });
-      continue;
+    const probe = cache.probeShader(codewordShaderId(readGeneration, pos));
+    let rawBit;
+    if (probe.state === "warm") {
+      rawBit = 1;
+      warmCount += 1;
+    } else if (probe.state === "cold") {
+      rawBit = 0;
+      coldCount += 1;
+    } else {
+      // Midpoint tie-breaker; Hamming SECDED will automatically correct a 1-bit miss
+      // or reject a 2+ bit mismatch.
+      rawBit = probe.totalMs < midpoint ? 1 : 0;
+      uncertainCount += 1;
     }
 
-    if (zero.state === "cold") {
-      coldSeenCount += 1;
-    }
-
-    await nextTick();
-    const one = cache.probeShader(bitShaderId(readGeneration, bitIndex, 1));
-    probedShaderCount += 1;
-
-    if (one.state === "cold") {
-      coldSeenCount += 1;
-    }
-
-    const pair = classifyBitPair(bitIndex, zero, one, calibration);
-    if (pair.status === "both-warm") {
-      // Slot appears polluted — disable early-exit so all remaining bits are fully verified.
-      earlyExitEnabled = false;
-    }
-    reads.push(pair);
+    rawBits[pos] = rawBit;
+    reads.push({
+      pos,
+      probe,
+      rawBit,
+      finalBit: rawBit,
+      corrected: false,
+      ...describeCodewordPosition(pos),
+    });
   }
 
-  const allDecoded = reads.every((entry) => entry.bit !== null);
-  let decodedOffset = 0;
-  if (allDecoded) {
-    for (const entry of reads) {
-      if (entry.bit === 1) {
-        decodedOffset |= 1 << entry.bitIndex;
-      }
+  const decoded = decodeHammingSECDED(rawBits);
+  if (decoded.ok && decoded.correctedPos !== null) {
+    const target = reads[decoded.correctedPos];
+    if (target) {
+      target.finalBit = decoded.bits[decoded.correctedPos];
+      target.corrected = true;
     }
   }
 
-  const validTimestamp = allDecoded && isValidOffsetSec(decodedOffset, epoch.epochUnixSec);
+  const validTimestamp = decoded.ok && isValidOffsetSec(decoded.offsetSec, epoch.epochUnixSec);
 
-  if (allDecoded && validTimestamp) {
-    const confidence = reads.every((entry) => entry.status === "decoded" || entry.status === "early-exit")
-      ? "high"
-      : "partial";
+  if (validTimestamp) {
+    const confidence =
+      decoded.status === "ok" && uncertainCount === 0 ? "high" : "corrected";
 
     // Copy-on-read: preserve the exact first-visit timestamp in nextGeneration
-    // (whose marker was already cached during marker scan).
-    const { writes: migrationWrites, summary: migrationSummary } = await writeOffsetToSlot(
+    // by compiling ONLY its 1-bits.
+    const migration = await writeCodewordToSlot(
       cache,
       nextGeneration,
-      decodedOffset,
+      decoded.offsetSec,
       "Перенос первого timestamp",
       onProgress,
     );
@@ -744,37 +926,40 @@ export async function detectFirstVisitTimestamp(gl, options = {}) {
       cache,
       calibration,
       markerProbes,
-      offsetSec: decodedOffset,
-      unixSec: epoch.epochUnixSec + decodedOffset,
+      offsetSec: decoded.offsetSec,
+      unixSec: epoch.epochUnixSec + decoded.offsetSec,
       confidence,
+      eccStatus: decoded.status,
+      correctedPos: decoded.correctedPos,
+      correctedMeta: decoded.correctedPos !== null ? describeCodewordPosition(decoded.correctedPos) : null,
       readGeneration,
       writtenGeneration: nextGeneration,
       reads,
-      skippedCount,
-      probedShaderCount,
-      migrationWrites,
-      migrationSummary,
+      warmCount,
+      coldCount,
+      uncertainCount,
+      migrationWrites: migration.writes,
+      migrationOnesCount: migration.onesCount,
+      migrationSummary: migration.summary,
       elapsedMs: performance.now() - startedTotal,
     };
   }
 
-  // Fallback: slot was polluted (all 50 shaders cached), empty, or unreadable.
-  // Marker #nextGeneration is already set, so immediately record a fresh 25-bit timestamp.
-  const bothWarmCount = reads.filter((entry) => entry.status === "both-warm").length;
-  const bothColdCount = reads.filter((entry) => entry.status === "both-cold").length;
-  const pollutedThreshold = Math.ceil(BIT_COUNT * 0.8);
+  // Fallback: slot is polluted (31/31 or 30/31 in cache), empty (0), double-bit corrupted,
+  // or out of valid year range. Marker #nextGeneration is already installed -> write fresh timestamp.
+  const pollutedThreshold = CODEWORD_BITS - 2; // 29..31 warm
   const reason =
-    bothWarmCount >= pollutedThreshold
+    warmCount >= pollutedThreshold
       ? "polluted-slot"
-      : bothColdCount >= pollutedThreshold
+      : coldCount >= pollutedThreshold || decoded.status === "empty"
         ? "empty-slot"
-        : !allDecoded
-          ? "partial-decode"
+        : decoded.status === "uncorrectable"
+          ? "double-error"
           : "out-of-range";
 
   const freshOffsetSec = getCurrentOffsetSec(epoch.epochUnixSec);
   const freshUnixSec = epoch.epochUnixSec + freshOffsetSec;
-  const { writes: reseedWrites, summary: reseedSummary } = await writeOffsetToSlot(
+  const reseed = await writeCodewordToSlot(
     cache,
     nextGeneration,
     freshOffsetSec,
@@ -791,14 +976,15 @@ export async function detectFirstVisitTimestamp(gl, options = {}) {
     markerProbes,
     offsetSec: freshOffsetSec,
     unixSec: freshUnixSec,
-    badDecodedOffset: allDecoded ? decodedOffset : null,
     readGeneration,
     writtenGeneration: nextGeneration,
     reads,
-    skippedCount,
-    probedShaderCount,
-    reseedWrites,
-    reseedSummary,
+    warmCount,
+    coldCount,
+    uncertainCount,
+    reseedWrites: reseed.writes,
+    reseedOnesCount: reseed.onesCount,
+    reseedSummary: reseed.summary,
     elapsedMs: performance.now() - startedTotal,
   };
 }

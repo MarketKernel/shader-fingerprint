@@ -431,10 +431,18 @@ canvas.ready { visibility: visible; }
   text-align: right;
 }
 
+.bits-table tr.ecc-row {
+  background: rgba(126, 214, 238, .03);
+}
+
 .bit-index {
   font-family: var(--mono);
   font-weight: 600;
   color: var(--text);
+}
+
+.bit-index.ecc-label {
+  color: var(--cyan);
 }
 
 .bit-weight {
@@ -444,14 +452,14 @@ canvas.ready { visibility: visible; }
 }
 
 .shader-cell {
-  min-width: 14rem;
+  min-width: 18rem;
 }
 
 .shader-cell-row {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: .55rem;
+  gap: .65rem;
   font-family: var(--mono);
   font-size: .82rem;
 }
@@ -459,11 +467,11 @@ canvas.ready { visibility: visible; }
 .shader-id-label {
   color: #827894;
   font-size: .74rem;
-  margin-right: .3rem;
+  margin-right: .35rem;
 }
 
 .shader-tag {
-  padding: .14rem .42rem;
+  padding: .14rem .44rem;
   border-radius: .35rem;
   font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-size: .73rem;
@@ -476,10 +484,10 @@ canvas.ready { visibility: visible; }
   border-color: rgba(133, 217, 182, .35);
 }
 
-.shader-tag[data-role="early-exit"] {
+.shader-tag[data-role="corrected"] {
   color: var(--cyan);
-  background: rgba(126, 214, 238, .10);
-  border-color: rgba(126, 214, 238, .32);
+  background: rgba(126, 214, 238, .12);
+  border-color: rgba(126, 214, 238, .38);
 }
 
 .shader-tag[data-role="cold"] {
@@ -522,6 +530,7 @@ canvas.ready { visibility: visible; }
 }
 
 .mini-bar span[data-role="cached"] { background: var(--mint); }
+.mini-bar span[data-role="corrected"] { background: var(--cyan); }
 .mini-bar span[data-role="written"] { background: linear-gradient(90deg, #ae8af5, #dea8f3); }
 .mini-bar span[data-role="warn"] { background: var(--amber); }
 
@@ -559,7 +568,7 @@ canvas.ready { visibility: visible; }
 .table-wrap:focus-visible { outline-offset: -3px; }
 
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: .85rem; }
-th, td { padding: .64rem .8rem; white-space: nowrap; }
+th, td { padding: .62rem .8rem; white-space: nowrap; }
 th:first-child, td:first-child { padding-left: 1.15rem; }
 th:last-child, td:last-child { padding-right: 1.15rem; }
 th { background: #191424; color: var(--muted); font-weight: 550; }
