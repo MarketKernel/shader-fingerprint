@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+    <meta name="color-scheme" content="dark">
+    <meta name="description" content="Чисто клиентская HTML + JS демонстрация сохранения времени первого визита (25-битный timestamp) в кэше шейдеров WebGL 2.">
+    <title>Shader Cache Lab — Время первого визита</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="./styles.css">
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="shell topbar-inner">
+        <div class="wordmark"><span class="logo" aria-hidden="true"></span> Shader Cache Lab</div>
+        <div class="engine" id="engine"><span class="status-dot"></span><span id="engine-label">Проверка WebGL 2</span></div>
+      </div>
+    </header>
+
+    <main class="shell">
+      <div class="intro">
+        <div>
+          <h1>Время первого визита</h1>
+          <p>Чисто клиентская демка на WebGL 2 без сервера: определяем повторный вход по маркерному шейдеру и храним 25-битный timestamp первого визита (секунды с 1 января UTC) в 50 битовых шейдерах кэша GPU.</p>
+        </div>
+        <div class="actions">
+          <button id="fill-slot" type="button" class="button-secondary" disabled title="Компилирует все 50 битовых шейдеров текущего активного слота, чтобы проверить авто-переход на новый маркер при следующем входе">Заполнить слот (50/50)</button>
+          <button id="reload" type="button">Перезагрузить тест</button>
+        </div>
+      </div>
+
+      <div class="workspace">
+        <section class="panel visual" aria-labelledby="visual-heading">
+          <div class="panel-header">
+            <h2 id="visual-heading">Предпросмотр шейдера</h2>
+            <span class="metadata" id="run-duration">GLSL ES 3.00</span>
+          </div>
+          <div class="stage">
+            <canvas id="shader" width="720" height="360" aria-label="Объёмное кольцо с фиолетовыми полосами, отрисованное шейдером"></canvas>
+            <div id="preview-status" class="stage-status">Подготовка WebGL 2…</div>
+          </div>
+          <div class="panel-footer">
+            <span class="stage-key"><span class="key-dot"></span> <span id="epoch-summary">Эпоха: загрузка…</span></span>
+            <span class="metadata" id="slot-badge">Слот —</span>
+          </div>
+        </section>
+
+        <section class="panel analysis" aria-labelledby="result-heading" aria-live="polite">
+          <div class="analysis-top">
+            <h2 id="result-heading">Результат детекции</h2>
+            <output id="verdict">Измеряем…</output>
+            <p class="verdict-detail" id="verdict-detail">Калибровка и проверка маркера запускаются при каждом открытии страницы.</p>
+
+            <div class="ts-card" id="ts-card">
+              <div class="ts-card-head">
+                <span>Первый визит в кэше GPU</span>
+                <span class="metadata" id="ts-meta">25 бит · 50 шейдеров</span>
+              </div>
+              <div class="ts-card-main">
+                <strong class="ts-date" id="first-visit-date">—</strong>
+                <span class="ts-relative" id="first-visit-age"></span>
+              </div>
+              <div class="ts-sub" id="first-visit-unix">Unix: —</div>
+              <div class="bit-pills" id="bit-pills" aria-label="Двоичное представление 25-битного смещения timestamp"></div>
+            </div>
+
+            <div class="reference"><span>Локальная метка (localStorage)</span><strong id="visit">—</strong></div>
+          </div>
+
+          <div class="timings">
+            <h3>Калибровка и маркер</h3>
+            <dl>
+              <div class="metric">
+                <dt>Маркер (слот #0)</dt>
+                <dd><span id="marker-time">—</span><span class="bar" aria-hidden="true"><span id="marker-bar"></span></span></dd>
+              </div>
+              <div class="metric">
+                <dt>Холодный контроль</dt>
+                <dd><span id="cold-time">—</span><span class="bar" aria-hidden="true"><span id="cold-bar"></span></span></dd>
+              </div>
+              <div class="metric">
+                <dt>Повтор (кэш)</dt>
+                <dd><span id="warm-time">—</span><span class="bar" aria-hidden="true"><span id="warm-bar"></span></span></dd>
+              </div>
+            </dl>
+          </div>
+        </section>
+      </div>
+
+      <section class="panel bits-panel" aria-labelledby="bits-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="bits-heading">25-битный timestamp · 50 шейдеров</h2>
+            <p class="panel-subtitle" id="bits-subtitle">Для каждого из 25 бит используется пара шейдеров («0» и «1»). Пробный рендер идёт в 1×1 пиксель, запись — параллельными батчами, чтение — с early-exit.</p>
+          </div>
+          <span class="metadata" id="bits-mode-badge">Ожидание…</span>
+        </div>
+        <div class="table-wrap bits-table-wrap" tabindex="0" role="region" aria-label="Таблица 50 битовых шейдеров">
+          <table class="bits-table">
+            <thead>
+              <tr>
+                <th scope="col">Бит</th>
+                <th scope="col">Шейдер «0»</th>
+                <th scope="col">Шейдер «1»</th>
+                <th scope="col">Значение</th>
+              </tr>
+            </thead>
+            <tbody id="bits-rows">
+              <tr>
+                <td colspan="4" class="empty-cell">Замер 50 битовых шейдеров ещё не завершён.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="panel-footer migration-footer" id="migration-footer" hidden>
+          <span id="migration-note"></span>
+        </div>
+      </section>
+
+      <section class="panel history" aria-labelledby="history-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="history-heading">История замеров</h2>
+            <p id="history-note">Хранится в localStorage этого браузера для сверки</p>
+          </div>
+          <button id="clear-storage" type="button" class="button-ghost">Очистить localStorage</button>
+        </div>
+        <p id="empty-history" class="empty-history">Здесь появятся завершённые замеры.</p>
+        <div id="history-table" class="table-wrap" hidden tabindex="0" role="region" aria-label="Таблица замеров">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Время запуска</th>
+                <th scope="col">localStorage</th>
+                <th scope="col">Детекция</th>
+                <th scope="col">Первый визит (GPU)</th>
+                <th scope="col">Слот</th>
+                <th scope="col">Маркер #0</th>
+                <th scope="col">Холодный</th>
+                <th scope="col">Кэш</th>
+                <th scope="col">Всего</th>
+              </tr>
+            </thead>
+            <tbody id="history-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <details class="method">
+        <summary>Как устроены probeShader(id), early-exit и смена маркеров</summary>
+        <p>Вся логика построена поверх одной функции <code>probeShader(id)</code>: по целому числу <code>id</code> она детерминированно генерирует уникальный GLSL-шейдер, компилирует и рисует его в <code>1×1</code> пиксель (<code>maxSteps = 1</code>, так что компилятор прогоняет полный AST, а GPU исполняет минимум работы), после чего по времени относительно калибровки определяет, был ли шейдер уже в кэше GPU.</p>
+        <p>На каждое поколение <code>g</code> отводится блок из <strong>51 ID</strong>: <code>g×51</code> — маркер присутствия, и ещё 50 ID — пары «0»/«1» для 25 бит смещения в секундах от 1 января текущего года UTC (<code>2²⁵ = 33 554 432</code> сек &gt; 366 дней). При первом входе маркер #0 компилируется с нуля, и 25 шейдеров текущего timestamp записываются параллельными батчами (с использованием <code>KHR_parallel_shader_compile</code>, если расширение доступно).</p>
+        <p>При повторном входе клиент сканирует маркеры <code>#0, #1, #2…</code> до первого холодного <code>g</code> (это сразу устанавливает следующий маркер присутствия) и читает активный слот <code>g−1</code> с оптимизацией <strong>early-exit</strong>: после подтверждения минимум двух холодных шейдеров в слоте, если шейдер «0» уверенно сработал из кэша, парный шейдер «1» пропускается. Восстановленный timestamp <strong>первого визита</strong> сразу переносится в слот <code>g</code> (copy-on-read).</p>
+        <p>Если в активном слоте все 50 шейдеров уже оказались в кэше (или слот повреждён), исходное время восстановить невозможно — клиент использует уже установленный новый маркер <code>g</code> и записывает в слот <code>g</code> свежий 25-битный timestamp. Проверить этот сценарий можно кнопкой «Заполнить слот (50/50)» перед перезагрузкой.</p>
+        <dl class="build-times" aria-label="Время сборки контрольных шейдеров и параметры компиляции">
+          <div><dt>Прогрев · сборка</dt><dd id="prime-build">—</dd></div>
+          <div><dt>Холодный · сборка</dt><dd id="cold-build">—</dd></div>
+          <div><dt>Кэш · сборка</dt><dd id="warm-build">—</dd></div>
+          <div><dt>Параллельная компиляция</dt><dd id="parallel-support">—</dd></div>
+        </dl>
+        <div class="probes-log" id="probes-log" hidden>
+          <h3>Пробы маркерных шейдеров</h3>
+          <ul id="probes-list"></ul>
+        </div>
+      </details>
+      <noscript><p>Для замера времени компиляции требуется JavaScript.</p></noscript>
+    </main>
+  </body>
+</html>
